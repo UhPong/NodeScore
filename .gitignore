@@ -1,0 +1,7 @@
+*
+!.gitignore
+!NodeScore.ico
+!NodeScore.pyw
+!README.md
+!requirements.txt
+!start.cmd
