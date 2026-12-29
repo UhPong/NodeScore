@@ -5,3 +5,5 @@
 !README.md
 !requirements.txt
 !start.cmd
+!udp_score.py
+!test_udp.py

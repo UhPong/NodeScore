@@ -37,7 +37,19 @@ def outbound(r):
     return o
 def checkstop():
     if STOP.is_set():raise InterruptedError()
-def game(port,n):
+from udp_score import series, metrics, combine
+
+
+def game(port,n,k):
+    if n == 300:
+        with concurrent.futures.ThreadPoolExecutor(2) as pool:
+            a=pool.submit(measure,port,n,k,time.monotonic)
+            b=pool.submit(measure,port,n,k,time.perf_counter)
+            return combine(a.result(),b.result())
+    return dict(measure(port,n,k),groups=[],rule=2)
+
+
+def measure(port,n,k,clock=None):
     h=b'stun.cloudflare.com'
     header=b'\0\0\0\3'+bytes([len(h)])+h+struct.pack('!H',3478)+bytes.fromhex('000100002112a442')
     samples=[]
@@ -48,7 +60,12 @@ def game(port,n):
         a=s.recv(64)
         if len(a)<10 or a[1]!=0:raise OSError()
         u.connect(('127.0.0.1',int.from_bytes(a[-2:],'big')))
+        if clock:
+            report=lambda count:Q.put(('progress',k,f'深测 {count}/300 ×2'))
+            return series(u,header,clock,checkstop,report if clock is time.perf_counter else lambda _:None,
+                          .5 if clock is time.perf_counter else 0)
         for i in range(n+1):
+            if i:samples.append(None)
             checkstop()
             key=os.urandom(12);t=time.perf_counter();u.send(header+key)
             while True:
@@ -58,15 +75,10 @@ def game(port,n):
                 try:d=u.recv(4096)
                 except socket.timeout:break
                 if bytes.fromhex('0101') in d and header[-4:]+key in d:
-                    if i:samples.append((time.perf_counter()-t)*1000)
+                    if i:samples[-1]=round((time.perf_counter()-t)*1000,1)
                     break
-            if i>=3 and not samples:break
-            STOP.wait(.14 if n<100 else max(0,1-(time.perf_counter()-t)))
-    if len(samples)<2:return dict(game=None,ms=None,jit=None,loss=None,p95=None,udp=f'有效回包不足 {len(samples)}/{i}')
-    m=statistics.median(samples);j=statistics.mean(abs(x-y) for x,y in zip(samples,samples[1:]))
-    p=sorted(samples)[math.ceil(len(samples)*.95)-1];l=100*(1-len(samples)/n)
-    score=max(0,round(100-.26*m-min(30,j*.9)-min(30,l*4)-min(24,(p-m)*.18)))
-    return dict(game=score,ms=round(m,1),jit=round(j,1),loss=round(l,1),p95=round(p,1),udp=f'{len(samples)}/{n} 回包')
+            STOP.wait(.14)
+    return metrics(samples)
 def site(port,target):
     checkstop()
     name,url=target
@@ -97,7 +109,7 @@ def probe(k,r,mode,n):
             else:raise OSError()
         data={};now=lambda:time.strftime('%m-%d %H:%M')
         with concurrent.futures.ThreadPoolExecutor(4) as pool:
-            if mode!='AI':gf=pool.submit(game,port,n)
+            if mode!='AI':gf=pool.submit(game,port,n,k)
             if mode!='游戏':
                 tests=list(pool.map(lambda x:site(port,x),TARGETS))
                 data.update(ai=round(sum(t[1] for t in tests)/3),sites=[t[0] for t in tests],at=now())
@@ -172,7 +184,7 @@ class Window(QMainWindow):
         h=line(panel,4)
         button(h,"选择目录",self.choose)
         self.refresh=button(h,'刷新节点',self.reload,'','刷新 v2rayN 节点   F5')
-        self.mode=group(h,['综合','游戏','AI']);self.depth=group(h,['快速 · 10 次','标准 · 30 次','深测 · 300 次'])
+        self.mode=group(h,['综合','游戏','AI']);self.depth=group(h,['快速 · 10 次','标准 · 30 次','深测 · 2×300 次'])
         self.depth.setCurrentIndex(1);self.mode.currentIndexChanged.connect(lambda i:self.depth.setEnabled(i!=2 and not self.busy))
 
         self.stopbtn=button(h,'停止',self.stop,'stop','停止本轮   Esc');self.stopbtn.hide()
@@ -235,7 +247,10 @@ class Window(QMainWindow):
     def value(self,k,c):
         d=self.hist.get(k,{})
         if c==2:return self.name(k)
-        if c==12:return self.states.get(k,d.get('udp','已测 AI' if d else '未测'))
+        if c==12:
+            if k in self.states:return self.states[k]
+            if 'game' in d and not d.get('rule'):return '旧版游戏分'
+            return d.get('udp','已测 AI' if d else '未测')
         if 9<=c<=11:return d.get('sites',[None]*3)[c-9]
         return d.get(self.fields[c])
     def render(self,*args):
@@ -307,9 +322,16 @@ class Window(QMainWindow):
         for j in range(3,13):
             if j in (3,4):lines.append(self.titles[j]+'    '+str(d.get(self.fields[j]) if d.get(self.fields[j])!=None else '—')+'      '+d.get('gt' if j==3 else 'at',''))
             else:lines.append(self.titles[j]+'    '+(self.table.item(i,j).text() or '—'))
+        if 'game' in d:
+            if not d.get('rule'):lines.append('旧版游戏分，建议重新测试')
+            else:
+                for tag,g in zip(['A · 单调时钟','B · 高精度'] if d['groups'] else ['本次采样'],d['groups'] or [d]):
+                    lines.extend(['',f"{tag}    {g['game']} 分    超时 {g['missing']}/{g['n']}",
+                        f"中位 {g['ms']}    抖动 {g['jit']}    P95 {g['p95']}    P99 {g['p99']}    最高 {g['peak']} ms".replace('None','—'),
+                        f"超过 100 ms   {g['slow']} 次      超过 150 ms   {g['severe']} 次"])
         box=QMessageBox(self);box.setWindowTitle('节点明细');box.setTextFormat(Qt.PlainText);box.setText('\n'.join(lines));box.exec()
     def help(self):
-        QMessageBox.information(self,'使用说明','勾选跨筛选保留，测试所选优先使用全部勾选项。测试列表仅测当前筛选结果。点击列标题排序。\n\nCtrl+F 搜索    F5 刷新    空格 勾选高亮行\nCtrl+A 全选列表    Ctrl+Enter 测试所选    Esc 停止\n\n游戏分根据 Cloudflare STUN 的 UDP 延迟、抖动、超时和 P95 计算，不能代表 PUBG 实际延迟。AI 分按三站匿名网页响应速度和 HTTP 200 成功率计算，不能预测封号或登录。成绩保留最近一次，双击查看日期。TUN 可能影响测试。')
+        QMessageBox.information(self,'使用说明','勾选跨筛选保留，测试所选优先使用全部勾选项。测试列表仅测当前筛选结果。深测两组并行，约 5 分钟，主表显示高精度组指标，分数偏重较差组。\n\nCtrl+F 搜索    F5 刷新    空格 勾选高亮行\nCtrl+A 全选列表    Ctrl+Enter 测试所选    Esc 停止\n\n游戏分根据 Cloudflare STUN 的 UDP 延迟、抖动、超时、P95、尖峰和最高延迟 计算，不能代表 PUBG 实际延迟。AI 分按三站匿名网页响应速度和 HTTP 200 成功率计算，不能预测封号或登录。成绩保留最近一次，双击查看日期。TUN 可能影响测试。')
 
     def startselected(self):
         self.start([k for k in self.rows if k in self.mark] or self.selected())
@@ -330,16 +352,20 @@ class Window(QMainWindow):
     def tick(self):
         while not Q.empty():
             kind,k,data=Q.get()
+            if kind=='progress':
+                self.states[k]=data
+                if k in self.keys:self.paintrow(self.keys.index(k),k)
+                continue
             if kind=='end':
                 self.busy=False;self.stopbtn.hide()
                 for b in (self.listbtn,self.startbtn,self.refresh,self.mode):b.setEnabled(True)
                 self.depth.setEnabled(self.mode.currentIndex()!=2)
-                self.states={k:v for k,v in self.states.items() if v!='测试中'}
+                self.states={k:v for k,v in self.states.items() if v!='测试中' and not v.endswith('×2')}
                 self.render();self.message.setText(('已停止' if STOP.is_set() else '已完成')+f'   {self.done} / {self.total}   ·   执行失败 {self.failed}')
                 if self.closing:self.close()
                 return
             if kind=='result':
-                self.hist.setdefault(k,{}).update(data);write(HIST,self.hist);self.states[k]=data.get('udp','已测 AI')
+                self.hist.setdefault(k,{}).update(data);write(HIST,self.hist);self.states[k]=data.get('udp','旧版游戏分' if 'game' in self.hist[k] and not self.hist[k].get('rule') else '已测 AI')
             else:self.states[k]=data
             if data!='测试中':
                 self.done+=1;self.failed+=int(kind!='result');self.progress.setValue(self.done)
