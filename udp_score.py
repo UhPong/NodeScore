@@ -42,9 +42,10 @@ def combine(a,b):
     return result
 
 
-def series(sock, header, clock, check, progress, offset, wait=select.select):
+def batch_series(sockets, header, clock, check, progress, offset, wait=select.select):
     pending = {}
-    values = [None]*300
+    values = {key:[None]*300 for key in sockets}
+    readers=list(sockets.values())
     start = clock()+3+offset
 
     def receive(until):
@@ -53,23 +54,27 @@ def series(sock, header, clock, check, progress, offset, wait=select.select):
             left = until-clock()
             if left <= 0:
                 return
-            if not wait([sock], [], [], min(.15,left))[0]:
-                continue
-            packet = sock.recv(4096)
-            now = clock()
-            pos = packet.find(bytes.fromhex('2112a442'))
-            if pos < 4 or packet[pos-4:pos-2] != b'\x01\x01':
-                continue
-            index, sent = pending.pop(packet[pos+4:pos+16], (-1,0))
-            if index >= 0 and now-sent <= 2:
-                values[index] = round((now-sent)*1000,1)
+            for sock in wait(readers, [], [], min(.15,left))[0]:
+                packet = sock.recv(4096)
+                now = clock()
+                pos = packet.find(bytes.fromhex('2112a442'))
+                if pos < 4 or packet[pos-4:pos-2] != bytes.fromhex('0101'):
+                    continue
+                token = packet[pos+4:pos+16]
+                if token not in pending:continue
+                key,index,sent = pending[token]
+                if sockets[key] is not sock:continue
+                del pending[token]
+                if index >= 0 and now-sent <= 2:
+                    values[key][index] = round((now-sent)*1000,1)
 
     for j in range(-3,300):
         receive(start+j)
-        key = os.urandom(12)
-        pending[key] = (j,clock())
-        sock.send(header+key)
+        for key,sock in sockets.items():
+            token = os.urandom(12)
+            pending[token] = (key,j,clock())
+            sock.send(header+token)
         if j >= 0 and (j+1)%5 == 0:
             progress(j+1)
     receive(start+301.1)
-    return metrics(values)
+    return {key:metrics(v) for key,v in values.items()}

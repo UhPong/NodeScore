@@ -37,19 +37,102 @@ def outbound(r):
     return o
 def checkstop():
     if STOP.is_set():raise InterruptedError()
-from udp_score import series, metrics, combine
+from contextlib import ExitStack
+from udp_score import batch_series, metrics, combine
+
+
+def deep_group(outbounds, clock, progress):
+    # Each timer group owns one core with a dedicated route per node.
+    cfg = dict(log={'disabled':True},inbounds=[],outbounds=[],route={'rules':[]})
+    ports = {}
+    with ExitStack() as reservations:
+        for i,(key,out) in enumerate(outbounds.items()):
+            sock = reservations.enter_context(socket.socket())
+            sock.bind(('127.0.0.1',0))
+            port = ports[key] = sock.getsockname()[1]
+            tag = f'in-{i}'
+            cfg['inbounds'].append(dict(type='mixed',tag=tag,listen='127.0.0.1',listen_port=port))
+            cfg['outbounds'].append(dict(out,tag=f'out-{i}'))
+            cfg['route']['rules'].append(dict(inbound=[tag],action='route',outbound=f'out-{i}'))
+    checkstop()
+    with ExitStack() as stack:
+        proc=subprocess.Popen([str(CORE),'run','-c','stdin'],stdin=subprocess.PIPE,
+            stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,creationflags=FLAGS,cwd=CORE.parent)
+        def cleanup():
+            if proc.poll() is None:proc.terminate()
+            proc.wait()
+        stack.callback(cleanup)
+        with proc.stdin as stream:stream.write(json.dumps(cfg).encode())
+        STOP.wait(1)
+        checkstop()
+        def check():
+            checkstop()
+            if proc.poll() is not None:raise RuntimeError('核心已退出')
+        check()
+        sockets={}
+        def read_exact(s,n):
+            buf=b''
+            while len(buf)<n:
+                part=s.recv(n-len(buf))
+                if not part:raise ConnectionError()
+                buf+=part
+            return buf
+        for key,port in ports.items():
+            check()
+            ctrl=stack.enter_context(socket.create_connection(('127.0.0.1',port),timeout=3))
+            ctrl.sendall(bytes.fromhex('050100'))
+            if read_exact(ctrl,2)!=bytes.fromhex('0500'):raise ConnectionError()
+            ctrl.sendall(bytes.fromhex('05030001000000000000'))
+            reply=read_exact(ctrl,10)
+            if reply[:4]!=bytes.fromhex('05000001'):raise ConnectionError()
+            u=stack.enter_context(socket.socket(socket.AF_INET,socket.SOCK_DGRAM))
+            u.connect(('127.0.0.1',int.from_bytes(reply[-2:],'big')))
+            sockets[key]=u
+        h=b'stun.cloudflare.com'
+        header=bytes([0,0,0,3,len(h)])+h+struct.pack('!H',3478)+bytes.fromhex('000100002112a442')
+        return batch_series(sockets,header,clock,check,progress,
+                            .5 if clock is time.perf_counter else 0)
+
+
+def deep_run(keys,rows,mode):
+    for base in range(0,len(keys),6):
+        if STOP.is_set():return
+        outs={}
+        for k in keys[base:base+6]:
+            try:outs[k]=outbound(rows[k])
+            except Exception:
+                Q.put(('state',k,'配置不支持'))
+                continue
+            Q.put(('state',k,'测试中'))
+        if not outs:continue
+        def report(n):
+            Q.put(('batch',list(outs),(base//6+1,n)))
+        try:
+            report(0)
+            with concurrent.futures.ThreadPoolExecutor(2) as pool:
+                a=pool.submit(deep_group,outs,time.monotonic,lambda _:None)
+                b=pool.submit(deep_group,outs,time.perf_counter,report)
+                first,second=a.result(),b.result()
+            checkstop()
+            stamp=time.strftime('%m-%d %H:%M')
+            for k in outs:
+                data=dict(combine(first[k],second[k]),gt=stamp,batch_size=len(outs))
+                Q.put(('result',k,data))
+        except InterruptedError:return
+        except Exception:
+            for k in outs:Q.put(('state',k,'深测失败'))
+    # Keep HTTP traffic out of the UDP measurement window.
+    if mode=='综合' and not STOP.is_set():
+        Q.put(('phase',None,None))
+        with concurrent.futures.ThreadPoolExecutor(4) as pool:
+            for _ in pool.map(lambda k:probe(k,rows[k],'AI',30),keys):pass
 
 
 def game(port,n,k):
-    if n == 300:
-        with concurrent.futures.ThreadPoolExecutor(2) as pool:
-            a=pool.submit(measure,port,n,k,time.monotonic)
-            b=pool.submit(measure,port,n,k,time.perf_counter)
-            return combine(a.result(),b.result())
-    return dict(measure(port,n,k),groups=[],rule=2)
+    return dict(measure(port,n),groups=[],rule=2)
 
 
-def measure(port,n,k,clock=None):
+def measure(port,n):
     h=b'stun.cloudflare.com'
     header=b'\0\0\0\3'+bytes([len(h)])+h+struct.pack('!H',3478)+bytes.fromhex('000100002112a442')
     samples=[]
@@ -60,10 +143,6 @@ def measure(port,n,k,clock=None):
         a=s.recv(64)
         if len(a)<10 or a[1]!=0:raise OSError()
         u.connect(('127.0.0.1',int.from_bytes(a[-2:],'big')))
-        if clock:
-            report=lambda count:Q.put(('progress',k,f'深测 {count}/300 ×2'))
-            return series(u,header,clock,checkstop,report if clock is time.perf_counter else lambda _:None,
-                          .5 if clock is time.perf_counter else 0)
         for i in range(n+1):
             if i:samples.append(None)
             checkstop()
@@ -124,6 +203,7 @@ def probe(k,r,mode,n):
             proc.wait()
 def run(keys,rows,mode,n):
     try:
+        if mode!='AI' and n==300:return deep_run(keys,rows,mode)
         with concurrent.futures.ThreadPoolExecutor(4) as pool:
             for _ in pool.map(lambda k:probe(k,rows[k],mode,n),keys):pass
     finally:Q.put(('end',None,None))
@@ -182,11 +262,12 @@ class Window(QMainWindow):
         w=QWidget();w.setObjectName('main');self.setCentralWidget(w)
         layout=panel=QVBoxLayout(w);layout.setContentsMargins(4,3,4,3);layout.setSpacing(3)
         h=line(panel,4)
-        button(h,"选择目录",self.choose)
+        self.choosebtn=button(h,"选择目录",self.choose)
         self.refresh=button(h,'刷新节点',self.reload,'','刷新 v2rayN 节点   F5')
         self.mode=group(h,['综合','游戏','AI']);self.depth=group(h,['快速 · 10 次','标准 · 30 次','深测 · 2×300 次'])
-        self.depth.setCurrentIndex(1);self.mode.currentIndexChanged.connect(lambda i:self.depth.setEnabled(i!=2 and not self.busy))
+        self.depth.setCurrentIndex(self.pref.get("depth",1));self.mode.currentIndexChanged.connect(lambda i:self.depth.setEnabled(i!=2 and not self.busy))
 
+        self.mode.setCurrentIndex(self.pref.get("mode",0))
         self.stopbtn=button(h,'停止',self.stop,'stop','停止本轮   Esc');self.stopbtn.hide()
         self.listbtn=button(h,'测试列表',lambda:self.start(self.keys),'','测试当前筛选结果')
         self.startbtn=button(h,'测试所选',self.startselected,'primary','优先测试已勾选节点，否则测试高亮行   Ctrl+Enter')
@@ -209,7 +290,7 @@ class Window(QMainWindow):
         t.setHorizontalHeaderLabels(self.titles);head.setSectionResizeMode(2,QHeaderView.Interactive)
         head.sectionClicked.connect(self.sort);t.cellClicked.connect(self.itemclick);t.cellDoubleClicked.connect(lambda i,c:self.info(i) if c>=2 else None)
         t.setContextMenuPolicy(Qt.CustomContextMenu);t.customContextMenuRequested.connect(self.menu)
-        self.progress=QProgressBar();self.progress.setTextVisible(False);self.progress.setFixedHeight(2);layout.addWidget(self.progress);self.progress.setValue(0)
+        self.progress=QProgressBar();self.progress.setTextVisible(False);self.progress.setFixedHeight(5);layout.addWidget(self.progress);self.progress.setValue(0)
         h=line(layout,16);h.setContentsMargins(6,1,6,1)
         self.count=label(h,'');self.sel=label(h,'')
         self.message=label(h,'双击查看明细，右键打开菜单');h.addStretch()
@@ -287,7 +368,7 @@ class Window(QMainWindow):
         self.tab=i
         for j,b in enumerate(self.tabs):b.setChecked(i==j)
         self.render()
-    def save(self):write(PREF,dict(stars=list(self.favs),sort=self.col,desc=self.desc))
+    def save(self):write(PREF,dict(mode=self.mode.currentIndex(),depth=self.depth.currentIndex(),stars=list(self.favs),sort=self.col,desc=self.desc))
     def sort(self,c):
         if c==0:return self.toggleall()
         if c==1:return self.filter(0 if self.tab==1 else 1)
@@ -322,6 +403,7 @@ class Window(QMainWindow):
         for j in range(3,13):
             if j in (3,4):lines.append(self.titles[j]+'    '+str(d.get(self.fields[j]) if d.get(self.fields[j])!=None else '—')+'      '+d.get('gt' if j==3 else 'at',''))
             else:lines.append(self.titles[j]+'    '+(self.table.item(i,j).text() or '—'))
+        if d.get('batch_size'):lines.append(f"同步深测 · 本批 {d['batch_size']} 个节点")
         if 'game' in d:
             if not d.get('rule'):lines.append('旧版游戏分，建议重新测试')
             else:
@@ -331,17 +413,23 @@ class Window(QMainWindow):
                         f"超过 100 ms   {g['slow']} 次      超过 150 ms   {g['severe']} 次"])
         box=QMessageBox(self);box.setWindowTitle('节点明细');box.setTextFormat(Qt.PlainText);box.setText('\n'.join(lines));box.exec()
     def help(self):
-        QMessageBox.information(self,'使用说明','勾选跨筛选保留，测试所选优先使用全部勾选项。测试列表仅测当前筛选结果。深测两组并行，约 5 分钟，主表显示高精度组指标，分数偏重较差组。\n\nCtrl+F 搜索    F5 刷新    空格 勾选高亮行\nCtrl+A 全选列表    Ctrl+Enter 测试所选    Esc 停止\n\n游戏分根据 Cloudflare STUN 的 UDP 延迟、抖动、超时、P95、尖峰和最高延迟 计算，不能代表 PUBG 实际延迟。AI 分按三站匿名网页响应速度和 HTTP 200 成功率计算，不能预测封号或登录。成绩保留最近一次，双击查看日期。TUN 可能影响测试。')
+        QMessageBox.information(self,'使用说明','勾选跨筛选保留，测试所选优先使用全部勾选项。测试列表仅测当前筛选结果。深测每批最多 6 个节点同步跑两组，约 5 分钟。综合深测最后单独测 AI，主表显示高精度组指标，分数偏重较差组。\n\nCtrl+F 搜索    F5 刷新    空格 勾选高亮行\nCtrl+A 全选列表    Ctrl+Enter 测试所选    Esc 停止\n\n游戏分根据 Cloudflare STUN 的 UDP 延迟、抖动、超时、P95、尖峰和最高延迟 计算，不能代表 PUBG 实际延迟。AI 分按三站匿名网页响应速度和 HTTP 200 成功率计算，不能预测封号或登录。成绩保留最近一次，双击查看日期。TUN 可能影响测试。')
 
     def startselected(self):
         self.start([k for k in self.rows if k in self.mark] or self.selected())
     def start(self,keys):
         if self.busy:return
         if not keys:return self.message.setText('请先勾选节点，或选中要测试的行')
-        self.busy=True;self.done=self.failed=0;self.total=len(keys)
-        self.progress.setRange(0,len(keys));self.progress.setValue(0)
+        self.save()
+        self.deep=self.depth.currentIndex()==2 and self.mode.currentText()!='AI'
+        self.batches=math.ceil(len(keys)/6)
+        if self.deep and len(keys)>6:
+            if QMessageBox.question(self,'分批深测',f'{len(keys)} 个节点分 {self.batches} 批，每批最多 6 个同步测试。UDP 预计约 {round(self.batches*5.1)} 分钟。继续吗？')!=QMessageBox.Yes:return
+        self.busy=True;self.done=self.failed=0;self.total=len(keys);self.phase='UDP' if self.deep else '测试'
+
+        self.progress.setRange(0,300*self.batches if self.deep else len(keys));self.progress.setValue(0)
         self.stopbtn.show();self.stopbtn.setEnabled(True)
-        for b in (self.listbtn,self.startbtn,self.refresh,self.mode,self.depth):b.setEnabled(False)
+        for b in (self.listbtn,self.startbtn,self.refresh,self.choosebtn,self.mode,self.depth):b.setEnabled(False)
         self.message.setText(f'准备测试   0 / {self.total}')
         STOP.clear()
         threading.Thread(target=run,args=(list(keys),self.rows,self.mode.currentText(),[10,30,300][self.depth.currentIndex()]),daemon=True).start()
@@ -352,29 +440,41 @@ class Window(QMainWindow):
     def tick(self):
         while not Q.empty():
             kind,k,data=Q.get()
-            if kind=='progress':
-                self.states[k]=data
-                if k in self.keys:self.paintrow(self.keys.index(k),k)
+            if kind=='phase':
+                self.phase='AI';self.done=0;self.deep=False
+                self.progress.setRange(0,self.total);self.progress.setValue(0)
+                self.message.setText('UDP 已完成，开始测试 AI 网站')
+                continue
+            if kind=='batch':
+                batch,n=data
+                self.progress.setValue((batch-1)*300+n)
+                if not STOP.is_set():
+                    self.message.setText(f'深测第 {batch}/{self.batches} 批   {len(k)} 个节点同步   {n}/300 × 2   本批约剩 {302-n} 秒')
+                for key in k:
+                    self.states[key]=f'深测 {n}/300 ×2'
+                    if key in self.keys:self.paintrow(self.keys.index(key),key)
                 continue
             if kind=='end':
                 self.busy=False;self.stopbtn.hide()
-                for b in (self.listbtn,self.startbtn,self.refresh,self.mode):b.setEnabled(True)
+                if not STOP.is_set():self.progress.setValue(self.progress.maximum())
+                for b in (self.listbtn,self.startbtn,self.refresh,self.choosebtn,self.mode):b.setEnabled(True)
                 self.depth.setEnabled(self.mode.currentIndex()!=2)
                 self.states={k:v for k,v in self.states.items() if v!='测试中' and not v.endswith('×2')}
-                self.render();self.message.setText(('已停止' if STOP.is_set() else '已完成')+f'   {self.done} / {self.total}   ·   执行失败 {self.failed}')
+                self.render();self.message.setText(('已停止' if STOP.is_set() else '已完成')+f'   {self.done} / {self.total}   ·   失败项 {self.failed}')
                 if self.closing:self.close()
                 return
             if kind=='result':
                 self.hist.setdefault(k,{}).update(data);write(HIST,self.hist);self.states[k]=data.get('udp','旧版游戏分' if 'game' in self.hist[k] and not self.hist[k].get('rule') else '已测 AI')
             else:self.states[k]=data
             if data!='测试中':
-                self.done+=1;self.failed+=int(kind!='result');self.progress.setValue(self.done)
-                if not STOP.is_set():self.message.setText(f'已处理 {self.done} / {self.total}   ·   {self.name(k)[:42]}')
+                self.done+=1;self.failed+=int(kind!='result')
+                if not self.deep:self.progress.setValue(self.done)
+                if not STOP.is_set():self.message.setText(f'{self.phase} 已处理 {self.done} / {self.total}   ·   {self.name(k)[:42]}')
                 self.summary()
             if k in self.keys:self.paintrow(self.keys.index(k),k)
     def closeEvent(self,event):
         if self.busy:self.closing=True;self.stop();event.ignore()
-        else:event.accept()
+        else:self.save();event.accept()
     def resizeEvent(self,event):
         super().resizeEvent(event)
         if hasattr(self,'keys'):
@@ -389,12 +489,16 @@ if __name__=='__main__':
     if not check:
         lock=QLockFile(str(DATA/'app.lock'))
         if not lock.tryLock(0):
-            u=ctypes.windll.user32;hw=u.FindWindowW(None,'节点评分 - NodeScore')
-            if hw:u.ShowWindow(hw,9);u.SetForegroundWindow(hw)
+            u=ctypes.windll.user32;u.FindWindowW.restype=ctypes.c_void_p;hw=u.FindWindowW(None,'节点评分 - NodeScore')
+            if hw:
+                handle=ctypes.c_void_p(hw)
+                if u.IsIconic(handle):u.ShowWindow(handle,9)
+                u.SetForegroundWindow(handle)
             sys.exit()
     w=Window()
     if check:w.setAttribute(Qt.WA_DontShowOnScreen)
     w.show()
+    if not check and V is None:QTimer.singleShot(100,w.choose)
     if check:
         app.processEvents();print(len(w.keys),len(w.hist));assert len(w.keys)==len(w.rows)
         w.toggleall();assert len(w.mark)==len(w.rows);w.clear();w.filter(2);print(len(w.keys))

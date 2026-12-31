@@ -4,7 +4,9 @@ Windows 桌面工具，按游戏网络质量和 AI 网站响应情况对比 v2ra
 
 ## 安装与启动
 
-使用 Windows 10/11、Python 3.10–3.13、系统 curl.exe 和自带 sing-box 的 v2rayN。下载源码 ZIP 后解压，在项目目录打开 PowerShell，执行
+Windows x64 用户可在 [Releases](https://github.com/UhPong/NodeScore/releases/latest) 下载 NodeScore-Windows-x64.zip。完整解压后双击 NodeScore.exe，保留同目录的 _internal 文件夹。首次启动选择可信的 v2rayN 目录。无需另装 Python。程序记住测试模式和采样档位，重复启动会尝试唤回已有窗口。首次发布的便携包未做代码签名。
+
+从源码运行时使用 Windows 10/11、Python 3.10–3.13、系统 curl.exe 和自带 sing-box 的 v2rayN。下载源码 ZIP 后解压，在项目目录打开 PowerShell，执行
 
     python -m venv .venv
     .\.venv\Scripts\python.exe -m pip install -r requirements.txt
@@ -19,7 +21,7 @@ Windows 桌面工具，按游戏网络质量和 AI 网站响应情况对比 v2ra
 
 ## 游戏评分 v2
 
-快速、标准分别预热 1 次后测 10、30 包。深测同时建立两条 SOCKS5 UDP 会话，目标均为 Cloudflare STUN。A 组用 monotonic，B 组用 perf_counter，两组启动相差约半秒，每组预热 3 包，再每秒发 1 包，共 300 包。按事务 ID 匹配乱序回包，超过 2 秒计为超时。每批最多 4 个节点，约 5 分 5 秒。两组共用网络，不能视为独立线路。
+快速、标准分别预热 1 次后测 10、30 包。深测同时建立两条 SOCKS5 UDP 会话，目标均为 Cloudflare STUN。A 组用 monotonic，B 组用 perf_counter，两组启动相差约半秒，每组预热 3 包，再每秒发 1 包，共 300 包。按事务 ID 匹配乱序回包，超过 2 秒计为超时。每批最多 6 个节点，约 5 分 5 秒。每个计时组独享一个 sing-box 进程，组内通过独立端口和路由同步向各节点发包。勾选 6 个节点后点「测试所选」即可同批对比。超过 6 个自动分批，最后一批只测剩余节点。综合深测完成所有 UDP 批次后再测 AI。两组共用网络，不能视为独立线路。
 
 主表的深测延迟、抖动、超时率及 P95 来自 B 组，回包数合计两组。双击查看各组分数、P99、峰值、超时数和超过 100 / 150 ms 的次数。旧版游戏分保留并标记，建议对候选节点同档复测。游戏分是经验指标，无法代表具体 PUBG 服务器的实战延迟。
 
